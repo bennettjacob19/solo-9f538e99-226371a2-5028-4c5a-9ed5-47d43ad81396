@@ -27,14 +27,16 @@ Lease semantics
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import sqlite3
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 
 class StoreError(Exception):
@@ -42,12 +44,15 @@ class StoreError(Exception):
 
     status = 500
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, extra: dict[str, Any] | None = None):
         super().__init__(message)
         self.message = message
+        # Extra structured fields rendered alongside ``error`` (e.g. the list
+        # of unwritten byte ranges returned with a 409 on image download).
+        self.extra = extra or {}
 
     def to_dict(self) -> dict[str, Any]:
-        return {"error": self.message}
+        return {"error": self.message, **self.extra}
 
 
 class BadRequest(StoreError):
@@ -60,6 +65,18 @@ class NotFound(StoreError):
 
 class LeaseError(StoreError):
     status = 409
+
+
+class Conflict(StoreError):
+    """The request conflicts with the current acceptance state (HTTP 409)."""
+
+    status = 409
+
+
+class Unavailable(StoreError):
+    """No point-in-time consistent image could be produced (HTTP 503)."""
+
+    status = 503
 
 
 def _hex(data: bytes) -> str:
@@ -95,6 +112,78 @@ class LeaseView:
             "status": self.status,
             "seq": self.seq,
             "born_seq": self.born_seq,
+        }
+
+
+class _RangeSet:
+    """Union of half-open integer ranges kept sorted and merged in memory.
+
+    Acceptance state deliberately never touches SQLite: a restart must wipe
+    the round, so an in-memory structure is both sufficient and correct.
+    """
+
+    def __init__(self) -> None:
+        self._starts: list[int] = []
+        self._ends: list[int] = []
+
+    def add(self, lo: int, hi: int) -> None:
+        index = bisect.bisect_left(self._starts, hi)
+        # Walk backwards over every interval overlapping [lo, hi) or touching
+        # it at a boundary; merging adjacency keeps the representation canonical.
+        while index > 0 and self._ends[index - 1] >= lo:
+            index -= 1
+            lo = min(lo, self._starts[index])
+            hi = max(hi, self._ends[index])
+        # Intervals at or after the insertion point that start inside the new
+        # range also fold into it (bisect alone only positions by start).
+        end_index = index
+        while (
+            end_index < len(self._starts) and self._starts[end_index] <= hi
+        ):
+            hi = max(hi, self._ends[end_index])
+            end_index += 1
+        self._starts[index:end_index] = [lo]
+        self._ends[index:end_index] = [hi]
+
+    def intervals(self) -> list[tuple[int, int]]:
+        return list(zip(self._starts, self._ends))
+
+    def missing(self, disk_bytes: int) -> list[tuple[int, int]]:
+        out: list[tuple[int, int]] = []
+        cursor = 0
+        for lo, hi in self.intervals():
+            if lo > cursor:
+                out.append((cursor, lo))
+            cursor = max(cursor, hi)
+        if cursor < disk_bytes:
+            out.append((cursor, disk_bytes))
+        return out
+
+    def covered(self) -> int:
+        return sum(hi - lo for lo, hi in self.intervals())
+
+
+@dataclass
+class AcceptanceRound:
+    """One verification round: what bytes landed since the operator started it."""
+
+    round_id: str
+    started_at: float
+    written: _RangeSet
+
+    def as_dict(self, disk_bytes: int) -> dict[str, Any]:
+        missing = self.written.missing(disk_bytes)
+        covered = self.written.covered()
+        return {
+            "active": True,
+            "round_id": self.round_id,
+            "started_at": self.started_at,
+            "disk_bytes": disk_bytes,
+            "written_bytes": covered,
+            "remaining_bytes": disk_bytes - covered,
+            "complete": not missing,
+            "written_ranges": [list(r) for r in self.written.intervals()],
+            "missing_ranges": [list(r) for r in missing],
         }
 
 
@@ -160,15 +249,34 @@ CREATE INDEX IF NOT EXISTS leases_client ON leases(client_id, status);
 
 
 class Store:
+    #: Bytes copied per snapshot attempt; writes only wait for one chunk at a
+    #: time, never for the whole image copy.
+    SNAPSHOT_CHUNK = 1024 * 1024
+    #: How many times a point-in-time copy is retried after a concurrent write.
+    SNAPSHOT_MAX_ATTEMPTS = 8
+
     def __init__(self, config: dict[str, Any]):
         self.disk_bytes = int(config["disk_bytes"])
         self.disk_path = config["disk_path"]
         self.db_path = config["db_path"]
+        default_dir = os.path.join(os.path.dirname(self.db_path), "snapshots")
+        self.snapshot_dir = config.get("snapshot_dir") or default_dir
         self._lock = threading.RLock()
+        # Acceptance bookkeeping is intentionally in-memory only: a restart
+        # wipes the round and the operator starts a fresh one on the same disk.
+        self._round: AcceptanceRound | None = None
+        # Bumped on every actual disk write; snapshots use it to prove the
+        # copied bytes are one single point-in-time view of the disk.
+        self._write_generation = 0
+        # Test seam: invoked after each chunk copy while the store lock is
+        # held, so a writer simulated inside races the snapshot exactly.
+        self.snapshot_attempt_hook: Callable[[int, int], None] | None = None
         for path in (self.disk_path, self.db_path):
             parent = os.path.dirname(path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
+        os.makedirs(self.snapshot_dir, exist_ok=True)
+        self._purge_snapshots()
         self._init_disk()
         self._init_db()
 
@@ -331,12 +439,35 @@ class Store:
             )
         return data
 
+    def _purge_snapshots(self) -> None:
+        """Remove image fragments left by a previous process.
+
+        Snapshots are per-round, in-memory state; a restart invalidates any
+        file a dead process may have staged in the snapshot directory.
+        """
+        with self._lock:
+            if not os.path.isdir(self.snapshot_dir):
+                return
+            for name in os.listdir(self.snapshot_dir):
+                if name.startswith("acceptance-") and name.endswith(".img"):
+                    try:
+                        os.unlink(os.path.join(self.snapshot_dir, name))
+                    except OSError:
+                        pass
+
     def _write_disk(self, lo: int, payload: bytes) -> None:
+        # Every genuine disk landing funnels through here: ordinary writes and
+        # continued holds that commit.  Replays, rejected writes and parked
+        # holds return before reaching this method, so only real landings bump
+        # the generation and mark the acceptance ranges (zero payloads count).
         with open(self.disk_path, "r+b") as fh:
             fh.seek(lo)
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
+        self._write_generation += 1
+        if self._round is not None:
+            self._round.written.add(lo, lo + len(payload))
 
     def _read_disk(self, lo: int, length: int) -> bytes:
         with open(self.disk_path, "rb") as fh:
@@ -896,6 +1027,142 @@ class Store:
             else:
                 body["tail"] = {"range": None, "hex": "", "ascii": ""}
             return body
+
+    # ------------------------------------------------------------ acceptance
+    def start_acceptance(self) -> dict[str, Any]:
+        """Open a fresh verification round on the retained disk image.
+
+        Only bytes that *land* from this instant are recorded.  Starting again
+        discards the previous round's tally and begins from an empty range set;
+        the disk image itself is always retained.
+        """
+        with self._lock:
+            round_id = time.strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:8]
+            self._round = AcceptanceRound(round_id, time.time(), _RangeSet())
+            return self._round.as_dict(self.disk_bytes)
+
+    def acceptance_status(self) -> dict[str, Any]:
+        with self._lock:
+            if self._round is None:
+                return {"active": False, "disk_bytes": self.disk_bytes}
+            return self._round.as_dict(self.disk_bytes)
+
+    def _require_round(self) -> AcceptanceRound:
+        if self._round is None:
+            raise Conflict(
+                "no active acceptance round; the operator must start one first"
+            )
+        return self._round
+
+    def acceptance_image(self) -> dict[str, Any]:
+        """Stage a point-in-time raw image of the fully written disk.
+
+        Returns the staged file's metadata.  The disk must be completely
+        covered by writes in this round; otherwise the request fails with the
+        list of every unwritten byte range and no image is produced.  The copy
+        is taken in chunks under short-lived locks, so concurrent writes never
+        wait for the whole copy (nor for the later HTTP transfer, which holds
+        no lock).  A write racing a copy invalidates that attempt and triggers
+        a fresh retry; if no consistent copy can be staged, callers get a 503
+        "retry" answer and never a half-finished image.
+        """
+        with self._lock:
+            round_state = self._require_round()
+            missing = round_state.written.missing(self.disk_bytes)
+            if missing:
+                raise Conflict(
+                    "disk is not fully written in this acceptance round; "
+                    f"{len(missing)} byte range(s) remain unwritten",
+                    extra={
+                        "round_id": round_state.round_id,
+                        "complete": False,
+                        "missing_ranges": [list(r) for r in missing],
+                        "remaining_bytes": self.disk_bytes
+                        - round_state.written.covered(),
+                    },
+                )
+            round_id = round_state.round_id
+            # Copying happens without holding the outer lock between chunks;
+            # the per-chunk lock below re-serialises against writers.
+            target = os.path.join(
+                self.snapshot_dir, f"acceptance-{round_id}-{uuid.uuid4().hex[:8]}.img"
+            )
+
+        try:
+            for attempt in range(1, self.SNAPSHOT_MAX_ATTEMPTS + 1):
+                generation = self._copy_image_once(target, attempt)
+                with self._lock:
+                    if self._round is None or self._round.round_id != round_id:
+                        raise Conflict(
+                            "the acceptance round was restarted while the image "
+                            "was being prepared; start the round and retry"
+                        )
+                    if self._write_generation == generation:
+                        # No write landed during the copy: every chunk came from
+                        # the same point-in-time disk view.
+                        return {
+                            "round_id": round_id,
+                            "snapshot_path": target,
+                            "disk_bytes": self.disk_bytes,
+                            "attempts": attempt,
+                            "download": f"/api/acceptance/image?round_id={round_id}",
+                        }
+            # Every attempt raced a writer: refuse rather than hand out a mix
+            # of bytes from different moments.
+            raise Unavailable(
+                "could not stage a consistent point-in-time image because writes "
+                "kept landing during the copy; retry the request shortly"
+            )
+        except BaseException:
+            self._discard(target)
+            raise
+
+    def _copy_image_once(self, target: str, attempt: int) -> int:
+        """Copy the disk in chunks; return the generation seen during the copy.
+
+        Each chunk is read and written while the store lock is held, so a
+        chunk itself is never torn by a concurrent write.  The lock is released
+        between chunks, so writers do not wait on the full image copy.  The
+        returned generation is compared afterwards: an unchanged generation
+        proves no write interleaved anywhere in the attempt.
+        """
+        with open(target, "wb") as out:
+            offset = 0
+            seen_generation = self._write_generation
+            while offset < self.disk_bytes:
+                length = min(self.SNAPSHOT_CHUNK, self.disk_bytes - offset)
+                with self._lock:
+                    chunk = self._read_disk(offset, length)
+                    out.write(chunk)
+                    out.flush()
+                    seen_generation = self._write_generation
+                    if self.snapshot_attempt_hook is not None:
+                        # Test seam: runs inside the lock, so a write issued
+                        # here blocks until the chunk copy releases it and then
+                        # bumps the generation, forcing a retry.
+                        self.snapshot_attempt_hook(attempt, offset)
+                offset += length
+            os.fsync(out.fileno())
+        if os.path.getsize(target) != self.disk_bytes:
+            raise Unavailable("staged image has the wrong size; retry the request")
+        return seen_generation
+
+    def _discard(self, path: str) -> None:
+        try:
+            if os.path.exists(path):
+                os.unlink(path)
+        except OSError:
+            pass
+
+    def discard_image(self, path: str) -> None:
+        """Remove a staged image once its transfer finishes (or fails)."""
+        # Only accept files inside the configured snapshot directory.
+        parent = os.path.realpath(self.snapshot_dir)
+        real = os.path.realpath(path)
+        if os.path.dirname(real) == parent and os.path.basename(real).startswith(
+            "acceptance-"
+        ):
+            self._discard(real)
 
 
 def build_store(config: dict[str, Any]) -> Store:

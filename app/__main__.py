@@ -5,7 +5,10 @@ import os
 from app.server import create_app
 
 if __name__ == "__main__":
+    # threaded=True so an image download (which streams without store locks)
+    # does not block concurrent disk writes in another request.
     create_app().run(
         host=os.environ.get("HOST", "0.0.0.0"),
         port=int(os.environ.get("PORT", "8000")),
+        threaded=True,
     )

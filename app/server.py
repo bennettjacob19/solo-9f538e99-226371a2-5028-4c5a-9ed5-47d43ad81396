@@ -12,7 +12,14 @@ import os
 import sys
 from typing import Any
 
-from flask import Flask, jsonify, render_template, request
+from flask import (
+    Flask,
+    Response,
+    jsonify,
+    render_template,
+    request,
+    stream_with_context,
+)
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:  # pragma: no cover - import path fix for `python app`
@@ -35,6 +42,9 @@ def _config() -> dict[str, Any]:
             "DISK_PATH", os.path.join(data_dir, "disk.img")
         ),
         "db_path": os.environ.get("DB_PATH", os.path.join(data_dir, "state.db")),
+        "snapshot_dir": os.environ.get(
+            "SNAPSHOT_DIR", os.path.join(data_dir, "snapshots")
+        ),
     }
 
 
@@ -177,6 +187,55 @@ def create_app(store: Store | None = None) -> Flask:
     @app.post("/api/holds/<rid>/continue")
     def continue_hold(rid: str):  # type: ignore[no-untyped-def]
         return jsonify(st().continue_hold(rid))
+
+    # ------------------------------------------------------------- acceptance
+    @app.post("/api/acceptance/start")
+    def start_acceptance():  # type: ignore[no-untyped-def]
+        # Operator action from the web page: keep the disk, open a fresh round
+        # and start tallying which bytes land from this instant on.
+        return jsonify(st().start_acceptance()), 201
+
+    @app.get("/api/acceptance")
+    def acceptance_status():  # type: ignore[no-untyped-def]
+        return jsonify(st().acceptance_status())
+
+    @app.get("/api/acceptance/image")
+    def acceptance_image():  # type: ignore[no-untyped-def]
+        # A 409 here carries every unwritten range; a 503 means no consistent
+        # point-in-time copy could be staged and the client should retry.  On
+        # success the staged file streams out without holding the store lock,
+        # so writes continue during the transfer.  The generator's finally
+        # block (run when the WSGI server closes the response iterator, also on
+        # a client disconnect) removes the staged file, so no half or stale
+        # image is ever left behind for a later caller.
+        info = st().acceptance_image()
+        path = info["snapshot_path"]
+        round_id = info["round_id"]
+
+        def generate():  # type: ignore[no-untyped-def]
+            try:
+                with open(path, "rb") as fh:
+                    while True:
+                        chunk = fh.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        yield chunk
+            finally:
+                st().discard_image(path)
+
+        resp = Response(
+            stream_with_context(generate()),
+            mimetype="application/octet-stream",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="disk-{round_id}.raw"'
+                ),
+                "Content-Length": str(info["disk_bytes"]),
+                "X-Acceptance-Round": round_id,
+                "X-Snapshot-Attempts": str(info["attempts"]),
+            },
+        )
+        return resp
 
     # ------------------------------------------------------------------ reads
     @app.get("/api/leases/<int:lid>/read")

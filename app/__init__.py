@@ -2,19 +2,23 @@
 
 from app.store import (  # noqa: F401
     BadRequest,
+    Conflict,
     LeaseError,
     NotFound,
     Store,
     StoreError,
+    Unavailable,
 )
 from app.server import create_app
 
 __all__ = [
     "BadRequest",
+    "Conflict",
     "LeaseError",
     "NotFound",
     "Store",
     "StoreError",
+    "Unavailable",
     "create_app",
 ]
 

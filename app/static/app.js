@@ -149,18 +149,51 @@
     }
   }
 
+  function renderAcceptance(data) {
+    const pill = $("#acceptance-pill");
+    const missing = $("#acceptance-missing");
+    const progress = $("#acceptance-progress");
+    const dl = $("#acceptance-download");
+    if (!data || !data.active) {
+      pill.textContent = "未开始";
+      pill.className = "pill";
+      progress.textContent = "尚未开始验收";
+      missing.textContent = "—";
+      dl.disabled = true;
+      return;
+    }
+    dl.disabled = false;
+    if (data.complete) {
+      pill.textContent = "已写齐 · 可下载";
+      pill.className = "pill ok";
+    } else {
+      pill.textContent = `验收中 · 缺 ${data.remaining_bytes} 字节`;
+      pill.className = "pill bad";
+    }
+    progress.textContent =
+      `轮次 ${data.round_id} · 已写 ${data.written_bytes}/${data.disk_bytes} 字节` +
+      (data.written_ranges.length ? ` · 已写区间 ${data.written_ranges.map((r) => `[${r[0]},${r[1]})`).join(" ")}` : "");
+    if (data.complete) {
+      missing.textContent = "无 —— 整盘已在本轮写齐";
+    } else {
+      missing.textContent = data.missing_ranges.map((r) => `[${r[0]}, ${r[1]})  共 ${r[1] - r[0]} 字节`).join("\n");
+    }
+  }
+
   async function refresh() {
     try {
-      const [status, holds, hist] = await Promise.all([
+      const [status, holds, hist, acceptance] = await Promise.all([
         api("GET", "/api/status"),
         api("GET", "/api/holds"),
         api("GET", "/api/history"),
+        api("GET", "/api/acceptance"),
       ]);
       setConn(true);
       renderLeases(status);
       renderHolds(holds);
       renderHandoffLog(status);
       renderHistory(hist);
+      renderAcceptance(acceptance);
     } catch (e) {
       setConn(false);
     }
@@ -250,6 +283,55 @@
     try {
       show($("#history-out"), await api("GET", "/api/history"), "ok");
     } catch (e) { show($("#history-out"), e.data || e.message, "bad"); }
+  });
+
+  $("#acceptance-start").addEventListener("click", async () => {
+    try {
+      const out = await api("POST", "/api/acceptance/start");
+      show($("#acceptance-out"),
+        `验收已开始（轮次 ${out.round_id}）：盘面保留，从此刻起记录实际落盘字节`, "ok");
+    } catch (e) { show($("#acceptance-out"), e.data || e.message, "bad"); }
+    refresh();
+  });
+
+  $("#acceptance-download").addEventListener("click", async () => {
+    // Fetch as a blob so a 409/503 JSON body can be surfaced with a retry
+    // hint instead of saving an error page as a .raw file.
+    try {
+      const res = await fetch("/api/acceptance/image");
+      if (!res.ok) {
+        let data;
+        try { data = await res.json(); } catch (e) { data = { error: "HTTP " + res.status }; }
+        if (res.status === 409 && data.missing_ranges) {
+          show($("#acceptance-out"),
+            `盘未写齐，拒绝下载。未写区间：\n` +
+            data.missing_ranges.map((r) => `[${r[0]}, ${r[1]})  共 ${r[1] - r[0]} 字节`).join("\n"),
+            "bad");
+        } else if (res.status === 503) {
+          show($("#acceptance-out"),
+            "取不到一致盘面（复制期间持续有写入），未交付任何半成品，请稍后重试", "warn");
+        } else {
+          show($("#acceptance-out"), data, "bad");
+        }
+        refresh();
+        return;
+      }
+      const blob = await res.blob();
+      const round = res.headers.get("X-Acceptance-Round") || "round";
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `disk-${round}.raw`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      show($("#acceptance-out"),
+        `镜像已下载（${blob.size} 字节，轮次 ${round}，对应当前已生效盘面的同一时刻快照）`, "ok");
+    } catch (e) {
+      show($("#acceptance-out"), "下载失败：" + e.message + "，请重试", "warn");
+    }
+    refresh();
   });
 
   refresh();

@@ -72,6 +72,21 @@
     <div id="handoff-out" class="out"></div>
   </section>
 
+  <section class="panel wide" id="acceptance-panel">
+    <h2>验收与镜像交付</h2>
+    <p class="sub">开始验收会保留盘面，并从这一刻起只给实际落盘的普通写入和暂停续写记账
+      （全零写入也算；暂停登记、拒绝、旧请求重放不计）。重启后验收轮清空，需重新开始。</p>
+    <div class="toolbar">
+      <button id="acceptance-start" type="button">开始验收</button>
+      <button id="acceptance-download" type="button" class="ghost">取 raw 镜像</button>
+      <span id="acceptance-pill" class="pill">未开始</span>
+    </div>
+    <div id="acceptance-progress" class="tail"></div>
+    <h3>未写字节区间（写齐后才可下载）</h3>
+    <pre id="acceptance-missing" class="out"></pre>
+    <div id="acceptance-out" class="out"></div>
+  </section>
+
   <section class="panel wide">
     <h2>读回</h2>
     <form id="read-form" class="grid">
